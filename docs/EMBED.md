@@ -31,9 +31,17 @@ For tests, point `[workers] launcher` and `[brain] launcher` at scripts that spe
 ```rust
 let config = jefe::config::Config::load(&path)?;
 let mut spec = config.job_spec("my-job-17", "add a --version flag", "/src/proj");
+spec.attended = true; // the default, false, never asks
 let mut job = jefe::start_embedded(spec, jefe::JobHost::local(), jefe::StateMode::Local).await?;
 while let Some(m) = job.messages.recv().await {
-    if let jefe::Message::Ask { ask, .. } = &m { job.control.answer(Some(ask.clone()), "approve"); }
+    if let jefe::Message::Ask { ask, kind, .. } = &m {
+        let text = match kind.as_deref() {
+            Some("plan") => "approve",
+            Some("finish") => "finish",
+            _ => "yes", // a real answer to `question` goes here
+        };
+        job.control.answer(Some(ask.clone()), text);
+    }
 }
 let report = job.done.await??;
 ```
@@ -57,7 +65,7 @@ let effects = jefe.step(input, now_ms);
 | `Run { id, host, exec, purpose }` | run `exec.script` with `exec.stdin` on `host` (an acc-ssh `Host::exec`, or anything that runs POSIX `sh`), then `Input::ExecDone { id, code, stdout, stderr }`. Use `code: -1` if it couldn't run. |
 | `Follow { worker, host, offset }` | stream the worker's acc log from `offset` as `Input::Bytes`, and its end as `Input::LogEnded` (acc-ssh's `Detached::attach`) |
 | `Unfollow { worker }` | stop that stream |
-| `Consult { ask, situation }` | ask a brain, then send `Input::Decided { ask, decision }` or `Input::BrainFailed { ask, why }`. `RulesBrain.decide(&situation)` answers at once. Only sent with `spec.brain.kind == Rules`: the other kinds launch and drive the orchestrator's own acc session through `Run` and `Follow` (its id is `jefe-<job>-b<n>`; `Follow.worker` then names it). |
+| `Consult { ask, situation }` | ask a brain, then send `Input::Decided { ask, decision }` or `Input::BrainFailed { ask, why }`. `RulesBrain.decide(&situation)` answers at once. Sent with `spec.brain.kind == Rules`, and with the other kinds once their harness has repeatedly failed to start: answer with the rules then. Otherwise those kinds launch and drive the orchestrator's own acc session through `Run` and `Follow` (its id is `jefe-<job>-b<n>`; `Follow.worker` then names it). |
 | `AskHuman { ask, question, options, kind }` | eventually send `Input::Human(HumanReply::Answer { … })`. `kind` is `Some("plan")` when the plan waits for approval, and `Some("finish")` when the orchestrator says the job is done and the result waits for review (`JobSpec::approve_finish`, default: when attended). Answer `finish` to end the job; any other text goes to the orchestrator as a note and the job goes back to wrap-up. |
 | `Emit(stamped)` | show or store the event |
 | `WakeIn { ms }` | send `Input::Tick` after `ms` |
@@ -71,8 +79,12 @@ The brain never runs anything. It returns one `Decision` naming one action, and 
 
 ### Roles and presets
 
-`spec.roles` changes or adds to the built-in roles (`jefe_core::job::builtin_roles()`: explorer, researcher, implementor, tester, reviewer); `spec.resolve(role)` is what a worker of that role runs with. `jefe_core::TeamPreset` is one camelCase JSON shape for "who orchestrates, who works, in which roles, within what budget" that the CLI (`jefe preset`), the desktop app and the iOS app share; `preset.apply(&mut spec)` writes it into a spec.
+`spec.roles` changes or adds to the built-in roles (`jefe_core::job::builtin_roles()`: explorer, researcher, implementor, tester, reviewer). An entry replaces the built-in role whole, `access` included, so start from `spec.role(id)` to change one. `spec.resolve(role)` is what a worker of that role runs with. `jefe_core::TeamPreset` is one camelCase JSON shape for "who orchestrates, who works, in which roles, within what budget" that the CLI (`jefe preset`), the desktop app and the iOS app share; `preset.apply(&mut spec)` writes it into a spec.
 
 ### State on the host, for many clients
 
 `jefe_core::Hosted` wraps `Jefe` and keeps the job's state on the job's host, so a desktop, a phone or the CLI can pick the same job up: `jobs/<id>/{job.json,events.ndjson,meta,lease,workers/<id>/final.md}` under `$JEFE_STATE_DIR` (default `$XDG_STATE_HOME/jefe`, else `~/.local/state/jefe`) **on the host**. It adds `Run` effects with `Purpose::Save` (debounced a second), `Purpose::Lease` (renewed every 10 s, 30 s TTL) and `Purpose::Release` to the loop's stream, so a host that runs effects for `Jefe` runs them for `Hosted` without more code. `Hosted::start(spec, client, now)` begins a job; to pick one up, run `store::lease_exec` (and check `parse_lease(..).ok`), then `store::load_exec` and `Hosted::open(snapshot, specs, client, now)`. `store::list_exec` + `parse_list` list the host's jobs with their holder. When another client takes the lease, `Hosted` emits `lease_lost` and stops driving; workers keep going in their acc sessions and decisions wait for the next client. `Hosted::release` gives the lease up on purpose (an app going to the background). The CLI does this with `--state host`.
+
+### From Swift or Kotlin
+
+`crates/jefe-ffi` has UniFFI bindings for the hosted loop. `JefeJob.start` takes a `JobSpec` as JSON (`new_job_spec_json`, then `apply_preset`), and `JefeJob.open` a snapshot from the host. Run what `take_effects` gives, `step` with each `Input` as JSON and run what comes back; an exec's stdin travels as bytes beside the effect's JSON. The rules' consultations are answered inside, so `Consult` never reaches the app. The lease, list and load scripts and their parsers, the presets and the built-in roles are functions beside it. The crate is a plain `lib`, to link into the app's own static library; `cargo run -p jefe-ffi --features bindgen --bin uniffi-bindgen -- generate ...` generates the bindings.

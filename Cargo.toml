@@ -15,7 +15,7 @@ publish = false
 jefe-core = { path = "crates/jefe-core" }
 # Pinned to a release tag, the same one sessh pins, so one acc-core is built
 # when jefe is embedded. Bump deliberately; acc calls live in
-# jefe-core's worker.rs and merge.rs and jefe's brain.rs only.
+# jefe-core's worker.rs, brain/session.rs and merge.rs only.
 acc-core = { git = "https://github.com/lum1n/acc", tag = "v0.9.0" }
 acc-ssh = { git = "https://github.com/lum1n/acc", tag = "v0.9.0" }
 anyhow = "1"
