@@ -349,7 +349,13 @@ impl Worker {
                         self.usage = s.usage().clone();
                     }
                 }
-                AccEvent::Plan(p) => self.plan = Some(p.clone()),
+                // Subagents report plans of their own, and a plan can be
+                // withdrawn: acc keeps the main conversation's.
+                AccEvent::Plan(_) | AccEvent::PlanRemoved { .. } => {
+                    if let Some(s) = &self.session {
+                        self.plan = s.progress().plan.clone();
+                    }
+                }
                 AccEvent::Quota(q) => {
                     self.quota = Some(q.clone());
                     if !u.replay {
@@ -515,5 +521,87 @@ impl Worker {
             sandbox: spec.sandbox.clone(),
             ..LaunchRequest::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::job::JobSpec;
+    use serde_json::{Value, json};
+
+    fn launched(harness: Harness) -> Worker {
+        let mut spec = JobSpec::new("j1", "Add a hello file", "/repo");
+        spec.workers.harness = harness;
+        let config = spec.resolve(&crate::job::default_role_name()).unwrap();
+        let mut w = Worker::new(
+            WorkerId::from("j1-w1"),
+            TaskId::from("t1"),
+            config,
+            HostId::from("local"),
+            "j1-w1".to_owned(),
+            0,
+        );
+        let req = LaunchRequest {
+            harness: Some(harness),
+            cwd: "/w".to_owned(),
+            ..LaunchRequest::default()
+        };
+        w.launch(req, Vec::new(), 0).unwrap();
+        w.on_launched("42\nL 0\n");
+        w
+    }
+
+    fn feed(w: &mut Worker, line: &Value) {
+        let updates = w.feed(format!("{line}\n").as_bytes(), 1);
+        w.observe(&updates);
+    }
+
+    fn steps(w: &Worker) -> Vec<String> {
+        w.plan
+            .iter()
+            .flat_map(|p| p.entries.iter().map(|e| e.content.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_subagents_plan_does_not_replace_the_workers() {
+        let todo = |id: &str, parent: Option<&str>, step: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": parent, "session_id": "s",
+                "message": {"id": format!("m-{id}"), "role": "assistant", "content": [
+                    {"type": "tool_use", "id": id, "name": "TodoWrite",
+                     "input": {"todos": [{"content": step, "status": "in_progress"}]}}]}})
+        };
+        let mut w = launched(Harness::Claude);
+        feed(&mut w, &todo("a", None, "Fix the bug"));
+        assert_eq!(steps(&w), ["Fix the bug"]);
+        feed(&mut w, &todo("b", Some("agent"), "Search the docs"));
+        assert_eq!(steps(&w), ["Fix the bug"]);
+        feed(&mut w, &todo("c", None, "Run the tests"));
+        assert_eq!(steps(&w), ["Run the tests"]);
+    }
+
+    #[test]
+    fn a_withdrawn_plan_is_forgotten() {
+        let update = |update: Value| {
+            json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s", "update": update}})
+        };
+        let mut w = launched(Harness::Copilot);
+        feed(
+            &mut w,
+            &update(
+                json!({"sessionUpdate": "plan_update", "plan": {"planId": "p1", "type": "items",
+                "entries": [{"content": "Fix the bug", "status": "pending"}]}}),
+            ),
+        );
+        assert_eq!(steps(&w), ["Fix the bug"]);
+        feed(
+            &mut w,
+            &update(json!({"sessionUpdate": "plan_removed", "planId": "p1"})),
+        );
+        assert_eq!(w.plan, None);
     }
 }
