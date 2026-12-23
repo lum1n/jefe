@@ -241,8 +241,10 @@ sandbox = true
 max_turns = 40
 
 # Roles: explorer, researcher, implementor, tester and reviewer are built in
-# and inherit [workers]. Change one, or add your own:
+# and inherit [workers]. Change one, or add your own. A section replaces the
+# built-in role, so say its access again unless it is "worktree":
 # [roles.explorer]
+# access = "read_only"
 # harness = "pi"
 # model = "opencode-go/deepseek-v4.1-flash"
 # effort = "low"

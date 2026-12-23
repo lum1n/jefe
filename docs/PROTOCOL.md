@@ -29,7 +29,7 @@ Error codes:
 - `bad_control`: a stdin line wasn't a valid control command. It is ignored and the job goes on.
 - `fatal`: jefe itself failed (bad arguments or config, no repository, unreachable host, I/O). Nothing follows.
 
-Exit codes: `0` done, `1` jefe failed (`fatal`), `2` failed or gave up, `3` cancelled, `4` the job ended in a non-final state (planning, running or needs a human).
+Exit codes: `0` done, `1` jefe failed (`fatal`), `2` failed or gave up, `3` cancelled, `4` the job ended in a non-final state (planning, awaiting approval, running or needs a human).
 
 ## Control commands (stdin)
 
@@ -43,9 +43,9 @@ Control is read when the job is attended, which is the default with `--json`. `-
 | `{"cmd":"cancel"}` | stops the job and keeps every branch; ends with `job_cancelled` and `bye` |
 | `{"cmd":"status"}` | prints a `snapshot` |
 
-How an answer is read depends on what was asked. On a review, `y`, `yes`, `ok`, `accept`, `lgtm` or `merge` accept the task, and anything else rejects it with the text as feedback. A worker's question gets the text as its answer. On an approval, `y`, `yes`, `ok` or `allow` grant it, and anything else denies it. On a login or exit problem, any answer respawns the worker. At planning and wrap-up, the text becomes a note and the brain is asked again. On the plan's approval (`ask.kind` is `plan`), `approve`, `y`, `yes`, `ok`, `go`, `lgtm` or `start` let the workers begin (`plan_approved`); anything else drops the planned tasks (`task_dropped`), becomes a note and the orchestrator plans again. On the result's review (`ask.kind` is `finish`), `finish`, `done`, `y`, `yes`, `ok` or `lgtm` end the job (`job_done` with the orchestrator's summary); anything else becomes a note, the job goes back to wrap-up and the orchestrator is asked again: it can plan more tasks, or say done again, which asks again.
+How an answer is read depends on what was asked. On a review, `y`, `yes`, `ok`, `accept`, `lgtm` or `merge` accept the task, and anything else rejects it with the text as feedback. A worker's question gets the text as its answer. On an approval, `allow` or any of the words that accept a review grant it, and anything else denies it. When a worker reported something other than done, the text is its next prompt. On a login or exit problem, any answer respawns the worker. At planning, at wrap-up and on a nudge, the text becomes a note and the brain is asked again. On the plan's approval (`ask.kind` is `plan`), `approve`, `approved`, `y`, `yes`, `ok`, `go`, `lgtm` or `start` let the workers begin (`plan_approved`); anything else drops the planned tasks (`task_dropped`), becomes a note and the orchestrator plans again. On the result's review (`ask.kind` is `finish`), `finish`, `done`, `y`, `yes`, `ok` or `lgtm` end the job (`job_done` with the orchestrator's summary); anything else becomes a note, the job goes back to wrap-up and the orchestrator is asked again: it can plan more tasks, or say done again, which asks again.
 
-An attended job reviews its result by default: when the orchestrator says the job is done, jefe asks with `kind: finish` while the workers and the orchestrator's session are still alive. The spec's `approve_finish` (`[finish] approve` in the config, `--approve-finish` / `--no-approve-finish`) turns this on or off; unset, it follows `attended`. While the result waits for review, the wall-clock limit does not fail the job.
+An attended job reviews its result by default: when the orchestrator says the job is done, jefe asks with `kind: finish` while the workers and the orchestrator's session are still alive. The spec's `approve_finish` (`[finish] approve` in the config, `--approve-finish` / `--no-approve-finish`) turns this on or off; unset, it is on. An unattended job never asks. While the result waits for review, the wall-clock limit does not fail the job.
 
 ## Events
 
@@ -96,14 +96,14 @@ Each `event` object has a `type`. Below are its fields. `?` marks a field that m
 | `worker_exited` | `worker`, `code?` |
 | `worker_replaced` | `from`, `to`, `harness`, `handoff` (true: another harness primed with the conversation; false: respawn) |
 | `worker_discarded` | `worker`: its session and worktree are gone |
-| `usage` | `worker`, `usage`: acc's `Usage` (`input_tokens?`, `output_tokens?`, `cache_read_tokens?`, `cache_write_tokens?`, `cost_usd?`, `context_used?`, `context_window?`) at each report |
+| `usage` | `worker`, `usage`: acc's `Usage` (`input_tokens?`, `output_tokens?`, `cache_read_tokens?`, `cache_write_tokens?`, `cost_usd?`, `context_used?`, `context_window?`, `other_cost?`: `{amount, currency}` in a unit other than US dollars) at each report |
 | `quota` | `worker`, `quota`: acc's `Quota` (`account?`, `plan?`, `windows`: `[{id, used_percent?, window_minutes?, resets_at?, status?}]`) |
 
 A worker's `result` is what it reported in its `jefe-result` block: `status` (`done`, `blocked`, `no_change` or `needs_input`), `summary`, `questions?` (`[{question, options}]`), `notes?` and, from a reviewer, `verdict?` (`accept` or `reject`; `summary` is then the feedback).
 
 Workers' acc sessions carry the labels `jefe_job`, `jefe_task` and `jefe_role`; the orchestrator's session carries `jefe_job` and `jefe_role=orchestrator`.
 
-Harness names: `claude`, `codex`, `cursor`, `copilot`, `opencode`, `pi` (see `jefe capabilities --json`).
+Harness names: `claude`, `codex`, `cursor`, `copilot`, `opencode`, `pi`, `antigravity` (see `jefe capabilities --json`).
 
 ### Decisions
 
@@ -115,7 +115,7 @@ Harness names: `claude`, `codex`, `cursor`, `copilot`, `opencode`, `pi` (see `je
 | `brain_started` | `session`, `harness`, `model?`: the orchestrator's harness session started (`[orchestrator] kind` other than `rules`). It is an acc session like a worker's; open it read-only to watch it think |
 | `brain_turn` | `session`, `ask?`, `text`: the orchestrator replied; `text` is its reply without the decision block |
 | `brain_ended` | `session`, `why`: the session was retired (one shot, turn limit), exited, timed out or the job ended |
-| `human_asked` | `ask`, `question`, `options`, `kind?` (`plan`) |
+| `human_asked` | `ask`, `question`, `options`, `kind?` (`plan` or `finish`) |
 | `human_answered` | `ask`, `text` |
 
 `trigger` is `{"kind": …}` plus the ids it is about:
@@ -168,15 +168,17 @@ Spawning workers and merging belong to the machine, not the brain.
 |---|---|
 | `jefe capabilities --json` | `{"type":"capabilities","version","jefe","acc","harnesses","brains"}` |
 | `jefe status [JOB] --json` | `{"type":"snapshot","job","driver_pid?"}` |
+| `jefe status [JOB] --json --live` | the same `snapshot` line, then the job's `event` lines as they happen, until it ends |
 | `jefe jobs --json` | one `{"type":"job","job","status","goal","driver_pid?"}` per job, newest first |
+| `jefe preset` | the built-in team preset, as indented JSON (see [EMBED.md](EMBED.md)) |
 
 ## Example
 
 ```
-{"type":"hello","version":1,"job":"tnw4th","jefe":"0.1.0","acc":"0.3.0"}
+{"type":"hello","version":1,"job":"tnw4th","jefe":"0.1.0","acc":"0.9.0"}
 {"type":"event","seq":1,"at_ms":1793651455100,"job":"tnw4th","event":{"type":"job_created","goal":"add hello","repo":"/src/proj","base":null,"host":"local"}}
 {"type":"event","seq":2,"at_ms":1793651455101,"job":"tnw4th","event":{"type":"consulted","ask":"a1","trigger":{"kind":"plan"}}}
-{"type":"event","seq":3,"at_ms":1793651455138,"job":"tnw4th","event":{"type":"decided","ask":"a1","decision":{"action":"plan","tasks":[{"title":"add hello","brief":"add hello"}],"rationale":"one task: the whole goal","confidence":1.0,"source":{"by":"rules"}}}}
+{"type":"event","seq":3,"at_ms":1793651455138,"job":"tnw4th","event":{"type":"decided","ask":"a1","decision":{"action":"plan","tasks":[{"title":"add hello","brief":"add hello","role":"implementor"}],"rationale":"one task: the whole goal","confidence":1.0,"source":{"by":"rules"}}}}
 …
 {"type":"event","seq":14,"at_ms":1793651461002,"job":"tnw4th","event":{"type":"job_done","summary":"…","merged":[{"task":"t1","title":"add hello","commit":"3f2a…"}],"branches":[]}}
 {"type":"bye","status":"done"}

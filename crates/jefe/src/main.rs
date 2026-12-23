@@ -38,7 +38,8 @@ struct RunArgs {
     /// The branch work merges into; it must be checked out.
     #[arg(long)]
     base: Option<String>,
-    /// The workers' harness (claude, codex, cursor, copilot, opencode, pi).
+    /// The workers' harness (claude, codex, cursor, copilot, opencode, pi,
+    /// antigravity).
     #[arg(long)]
     harness: Option<String>,
     /// Who decides at judgment points: the rules, a fresh harness session
