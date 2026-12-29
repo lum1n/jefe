@@ -523,4 +523,20 @@ mod tests {
         assert_eq!(spec.budget.max_cost_usd, Some(2.5));
         assert!(Config::parse("[roles.bad id]\nenabled = false\n").is_err());
     }
+
+    #[test]
+    fn a_role_section_replaces_the_builtin_access_too() {
+        use jefe_core::Access;
+
+        let access = |text: &str| {
+            let spec = Config::parse(text).unwrap().job_spec("j", "g", "/r");
+            spec.resolve("explorer").unwrap().access
+        };
+        assert_eq!(access(""), Access::ReadOnly);
+        assert_eq!(access("[roles.explorer]\neffort = \"low\"\n"), Access::Worktree);
+        assert_eq!(
+            access("[roles.explorer]\naccess = \"read_only\"\neffort = \"low\"\n"),
+            Access::ReadOnly
+        );
+    }
 }

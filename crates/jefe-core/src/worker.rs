@@ -566,14 +566,26 @@ mod tests {
             .collect()
     }
 
+    /// Claude's main conversation (or the subagent `parent`) writes a plan.
+    fn todo(id: &str, parent: Option<&str>, step: &str) -> Value {
+        json!({"type": "assistant", "parent_tool_use_id": parent, "session_id": "s",
+            "message": {"id": format!("m-{id}"), "role": "assistant", "content": [
+                {"type": "tool_use", "id": id, "name": "TodoWrite",
+                 "input": {"todos": [{"content": step, "status": "in_progress"}]}}]}})
+    }
+
+    /// `w` as a restarted jefe has it, following a log of `log_len` bytes.
+    fn restarted(w: &Worker, log_len: usize) -> Worker {
+        let spec = w.session().unwrap().spec().clone();
+        let mut again: Worker = serde_json::from_value(serde_json::to_value(w).unwrap()).unwrap();
+        again.reattach(spec, Vec::new()).unwrap();
+        again.on_status(&format!("alive 42 {log_len}\n"), 2);
+        assert!(again.is_replaying());
+        again
+    }
+
     #[test]
     fn a_subagents_plan_does_not_replace_the_workers() {
-        let todo = |id: &str, parent: Option<&str>, step: &str| {
-            json!({"type": "assistant", "parent_tool_use_id": parent, "session_id": "s",
-                "message": {"id": format!("m-{id}"), "role": "assistant", "content": [
-                    {"type": "tool_use", "id": id, "name": "TodoWrite",
-                     "input": {"todos": [{"content": step, "status": "in_progress"}]}}]}})
-        };
         let mut w = launched(Harness::Claude);
         feed(&mut w, &todo("a", None, "Fix the bug"));
         assert_eq!(steps(&w), ["Fix the bug"]);
@@ -603,5 +615,61 @@ mod tests {
             &update(json!({"sessionUpdate": "plan_removed", "planId": "p1"})),
         );
         assert_eq!(w.plan, None);
+    }
+
+    #[test]
+    fn withdrawing_another_plan_keeps_the_current_one() {
+        let update = |update: Value| {
+            json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s", "update": update}})
+        };
+        let mut w = launched(Harness::Copilot);
+        for (id, step) in [("p1", "Fix the bug"), ("p2", "Run the tests")] {
+            feed(
+                &mut w,
+                &update(
+                    json!({"sessionUpdate": "plan_update", "plan": {"planId": id, "type": "items",
+                    "entries": [{"content": step, "status": "pending"}]}}),
+                ),
+            );
+        }
+        feed(
+            &mut w,
+            &update(json!({"sessionUpdate": "plan_removed", "planId": "p1"})),
+        );
+        assert_eq!(steps(&w), ["Run the tests"]);
+    }
+
+    #[test]
+    fn plans_made_while_jefe_was_away_are_caught_up_on() {
+        let before = format!("{}\n", todo("a", None, "Fix the bug"));
+        let away = format!(
+            "{}\n{}\n",
+            todo("b", None, "Run the tests"),
+            todo("c", Some("agent"), "Search the docs")
+        );
+        let mut w = launched(Harness::Claude);
+        let updates = w.feed(before.as_bytes(), 1);
+        w.observe(&updates);
+
+        // From the session's snapshot, only what came since is read.
+        w.session_snapshot = w.snapshot();
+        assert!(w.session_snapshot.is_some());
+        let mut again = restarted(&w, before.len() + away.len());
+        assert_eq!(again.offset(), before.len() as u64);
+        assert_eq!(steps(&again), ["Fix the bug"]);
+        let updates = again.feed(away.as_bytes(), 3);
+        assert_eq!(again.observe(&updates), [], "history is not acted on");
+        assert!(!again.is_replaying());
+        assert_eq!(steps(&again), ["Run the tests"]);
+
+        // Without a usable one, the whole log is.
+        w.session_snapshot = Some("not a snapshot".to_owned());
+        let mut again = restarted(&w, before.len() + away.len());
+        assert_eq!(again.offset(), 0);
+        let updates = again.feed(format!("{before}{away}").as_bytes(), 3);
+        assert_eq!(again.observe(&updates), [], "history is not acted on");
+        assert!(!again.is_replaying());
+        assert_eq!(steps(&again), ["Run the tests"]);
     }
 }
