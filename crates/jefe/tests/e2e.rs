@@ -790,3 +790,37 @@ fn host_side_state_is_saved_and_leased() {
     assert_eq!(again.status.code(), Some(0), "{}", text(&again));
     assert!(text(&again).contains("\"status\":\"done\""), "{}", text(&again));
 }
+
+/// An acc bump can add a harness: `--help` and the protocol docs must name
+/// every one `capabilities` lists.
+#[test]
+fn every_harness_is_in_the_help_and_the_docs() {
+    let env = Env::new();
+    let caps = env.jefe(&["capabilities", "--json"]);
+    let caps: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
+    let mut harnesses: Vec<&str> = caps["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect();
+    harnesses.sort_unstable();
+
+    let help = env.jefe(&["run", "--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", text(&help));
+    let help = String::from_utf8(help.stdout).unwrap();
+    let (_, listed) = help.split_once("The workers' harness (").expect("--harness help");
+    let (listed, _) = listed.split_once(')').unwrap();
+    let mut listed: Vec<&str> = listed.split(',').map(str::trim).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, harnesses);
+
+    let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/PROTOCOL.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let line = doc.lines().find(|l| l.starts_with("Harness names: ")).unwrap();
+    let missing: Vec<&&str> = harnesses
+        .iter()
+        .filter(|h| !line.contains(&format!("`{h}`")))
+        .collect();
+    assert!(missing.is_empty(), "docs/PROTOCOL.md doesn't name {missing:?}");
+}
